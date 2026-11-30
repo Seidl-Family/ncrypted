@@ -27,34 +27,78 @@ const SUPPORTED_FRESH_MS = 60 * 60 * 1000; // use the shared copy without asking
 const SUPPORTED_KEEP_S = 7 * 86400; // keep a stale copy as a fallback for a week
 
 /**
- * The facilitator's /supported list rarely changes, but every cold instance fetches it before it can
- * build a 402 or verify a payment, and that call often times out or fails. When it does, a paying
- * agent gets a 502 and no secret. Share one copy across instances in Redis: use it while fresh,
- * refresh it after an hour, and fall back to the stale copy when the facilitator can't be reached.
+ * Keep a promise running after the response is sent, where the platform allows it. On Vercel the
+ * instance is frozen as soon as the response goes out; a facilitator call still in flight then sits
+ * frozen until the next request wakes the instance, and its timeout fires the moment it thaws.
+ * Next.js and Vercel expose the current request's waitUntil on these global request contexts.
+ * Outside a request (build, local scripts) there is none, and the promise simply runs.
+ */
+function keepAlive(promise: Promise<unknown>) {
+  for (const name of ["@next/request-context", "@vercel/request-context"]) {
+    const ctx = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } | undefined }>)[
+      Symbol.for(name)
+    ]?.get?.();
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(promise);
+      return;
+    }
+  }
+}
+
+/**
+ * The facilitator's /supported list rarely changes, but every cold instance asks for it before it can
+ * build a 402 or verify a payment. @x402/next starts that call in the background when the route
+ * module loads, so on a request that doesn't pay (a free create, a read) the response is sent while
+ * the call is still running, the instance is frozen, and the call times out when the instance next
+ * wakes. Share one copy across instances in Redis instead, and never make a request wait on it when
+ * a copy exists: serve the copy, refresh a stale one in the background (kept alive past the response
+ * where possible), and fetch inline only when there is no usable copy at all.
  */
 class CachedFacilitatorClient extends HTTPFacilitatorClient {
-  override async getSupported(): Promise<Supported> {
-    let store: ReturnType<typeof getStore> | undefined;
+  private refreshing: Promise<void> | null = null;
+
+  private store() {
     try {
-      store = getStore();
+      return getStore();
     } catch {
-      store = undefined; // no Redis (local build): go straight to the facilitator
+      return undefined; // no Redis (local build): go straight to the facilitator
     }
-    const key = supportedKey(this.url);
-    const stored = store ? await store.getJson<{ at: number; value: Supported }>(key).catch(() => null) : null;
+  }
+
+  private async fetchAndStore(): Promise<Supported> {
+    const value = await super.getSupported();
+    if (coversNetwork(value)) await this.store()?.setJson(supportedKey(this.url), { at: Date.now(), value }, SUPPORTED_KEEP_S).catch(() => {});
+    return value;
+  }
+
+  private refreshInBackground(copyAt: number) {
+    if (this.refreshing) return;
+    const started = Date.now();
+    this.refreshing = this.fetchAndStore()
+      .then(() => undefined)
+      .catch((err) => {
+        // Far longer than the timeout means the instance was frozen mid-call, not that the facilitator
+        // was slow; the next stale read retries either way.
+        const paused = Date.now() - started > FACILITATOR_TIMEOUT_MS + 5_000;
+        console.warn(
+          `Facilitator /supported refresh ${paused ? "interrupted by an instance pause" : "failed"}, still using copy from ${new Date(copyAt).toISOString()}: ${describeError(err)}`,
+        );
+      })
+      .finally(() => {
+        this.refreshing = null;
+      });
+    keepAlive(this.refreshing);
+  }
+
+  override async getSupported(): Promise<Supported> {
+    const store = this.store();
+    const stored = store ? await store.getJson<{ at: number; value: Supported }>(supportedKey(this.url)).catch(() => null) : null;
     const cached = stored && coversNetwork(stored.value) ? stored : null;
-    if (cached && Date.now() - cached.at < SUPPORTED_FRESH_MS) return cached.value;
-    try {
-      const value = await super.getSupported();
-      if (coversNetwork(value)) await store?.setJson(key, { at: Date.now(), value }, SUPPORTED_KEEP_S).catch(() => {});
-      return value;
-    } catch (err) {
-      if (cached) {
-        console.warn(`Facilitator /supported failed, using copy from ${new Date(cached.at).toISOString()}: ${describeError(err)}`);
-        return cached.value;
-      }
-      throw err;
+    if (cached) {
+      if (Date.now() - cached.at >= SUPPORTED_FRESH_MS) this.refreshInBackground(cached.at);
+      return cached.value;
     }
+    return this.fetchAndStore();
   }
 }
 
