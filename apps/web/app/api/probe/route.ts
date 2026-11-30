@@ -81,9 +81,7 @@ async function probe(host: string) {
 export async function GET() {
   const results: Record<string, unknown> = {};
   for (const host of TARGETS) results[host] = await probe(host);
-  return Response.json({
-    functionRegion: process.env.VERCEL_REGION ?? "unknown",
-    at: new Date().toISOString(),
-    results,
-  });
+  const report = { functionRegion: process.env.VERCEL_REGION ?? "unknown", at: new Date().toISOString(), results };
+  console.log(`cdp probe: ${JSON.stringify(report)}`);
+  return Response.json(report);
 }
