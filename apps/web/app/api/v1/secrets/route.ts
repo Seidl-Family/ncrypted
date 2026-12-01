@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { withX402 } from "@x402/next";
 import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
 import { z } from "zod";
-import { resourceServer, NETWORK, PRICE, PAY_TO } from "@/lib/x402";
+import { resourceServer, refreshFacilitatorList, NETWORK, PRICE, PAY_TO } from "@/lib/x402";
 import { storeSecret } from "@/lib/secrets";
 import { json, error, publicOrigin } from "@/lib/http";
 import { claimFree, clientIp, clientName, freeRemaining, track, FREE_MAX_TTL, FREE_PER_DAY } from "@/lib/usage";
@@ -88,6 +88,7 @@ const paid = withX402(
  * Everything else, including requests once the quota is used, goes through x402.
  */
 export async function POST(req: NextRequest) {
+  refreshFacilitatorList();
   if (!PAY_TO) return error("Service is not configured", 503);
   const paying = req.headers.has("payment-signature") || req.headers.has("x-payment");
   // Clients that need a paid secret (e.g. for email delivery) opt out of the free tier.
