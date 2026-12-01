@@ -1,5 +1,6 @@
 import { x402ResourceServer } from "@x402/next";
 import { HTTPFacilitatorClient } from "@x402/core/server";
+import { after } from "next/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { bazaarResourceServerExtension } from "@x402/extensions/bazaar";
 import { createFacilitatorConfig } from "@coinbase/x402";
@@ -31,31 +32,38 @@ const SUPPORTED_KEEP_S = 7 * 86400; // keep a stale copy as a fallback for a wee
  * instance is frozen as soon as the response goes out; a facilitator call still in flight then sits
  * frozen until the next request wakes the instance, and its timeout fires the moment it thaws.
  * Next.js and Vercel expose the current request's waitUntil on these global request contexts.
- * Outside a request (build, local scripts) there is none, and the promise simply runs.
+ * Returns false outside a request (module load, build, local scripts), where there is none.
  */
-function keepAlive(promise: Promise<unknown>) {
+function keepAlive(promise: Promise<unknown>): boolean {
   for (const name of ["@next/request-context", "@vercel/request-context"]) {
     const ctx = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } | undefined }>)[
       Symbol.for(name)
     ]?.get?.();
     if (ctx?.waitUntil) {
       ctx.waitUntil(promise);
-      return;
+      return true;
     }
   }
+  return false;
 }
+
+const inRequest = () => keepAlive(Promise.resolve());
+
+/** How often one instance looks at the shared copy from inside a request. */
+const CHECK_EVERY_MS = 60 * 1000;
 
 /**
  * The facilitator's /supported list rarely changes, but every cold instance asks for it before it can
- * build a 402 or verify a payment. @x402/next starts that call in the background when the route
- * module loads, so on a request that doesn't pay (a free create, a read) the response is sent while
- * the call is still running, the instance is frozen, and the call times out when the instance next
- * wakes. Share one copy across instances in Redis instead, and never make a request wait on it when
- * a copy exists: serve the copy, refresh a stale one in the background (kept alive past the response
- * where possible), and fetch inline only when there is no usable copy at all.
+ * build a 402 or verify a payment. @x402/next asks when the route module loads, outside any request,
+ * so a call started then can't be kept alive: the response goes out, the instance is frozen, and the
+ * call times out when the instance next wakes. Share one copy across instances in Redis instead:
+ * serve the copy without waiting, and renew it only from inside a request (refreshFacilitatorList,
+ * called by the route handlers), where the platform keeps the call running after the response.
+ * Fetch inline only when there is no usable copy at all.
  */
 class CachedFacilitatorClient extends HTTPFacilitatorClient {
   private refreshing: Promise<void> | null = null;
+  private checkedAt = 0;
 
   private store() {
     try {
@@ -65,37 +73,52 @@ class CachedFacilitatorClient extends HTTPFacilitatorClient {
     }
   }
 
+  private async readCopy() {
+    const store = this.store();
+    const stored = store ? await store.getJson<{ at: number; value: Supported }>(supportedKey(this.url)).catch(() => null) : null;
+    return stored && coversNetwork(stored.value) ? stored : null;
+  }
+
   private async fetchAndStore(): Promise<Supported> {
     const value = await super.getSupported();
     if (coversNetwork(value)) await this.store()?.setJson(supportedKey(this.url), { at: Date.now(), value }, SUPPORTED_KEEP_S).catch(() => {});
     return value;
   }
 
-  private refreshInBackground(copyAt: number) {
-    if (this.refreshing) return;
+  private refresh(copyAt: number | null): Promise<void> {
+    if (this.refreshing) return this.refreshing;
     const started = Date.now();
     this.refreshing = this.fetchAndStore()
       .then(() => undefined)
       .catch((err) => {
         // Far longer than the timeout means the instance was frozen mid-call, not that the facilitator
-        // was slow; the next stale read retries either way.
+        // was slow; the next request retries either way.
         const paused = Date.now() - started > FACILITATOR_TIMEOUT_MS + 5_000;
-        console.warn(
-          `Facilitator /supported refresh ${paused ? "interrupted by an instance pause" : "failed"}, still using copy from ${new Date(copyAt).toISOString()}: ${describeError(err)}`,
-        );
+        const copy = copyAt ? `still using copy from ${new Date(copyAt).toISOString()}` : "no saved copy";
+        console.warn(`Facilitator /supported refresh ${paused ? "interrupted by an instance pause" : "failed"}, ${copy}: ${describeError(err)}`);
       })
       .finally(() => {
         this.refreshing = null;
       });
-    keepAlive(this.refreshing);
+    return this.refreshing;
+  }
+
+  /** Renew the shared copy when it is stale or missing. Call only from inside a request. */
+  async refreshIfStale(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    if (Date.now() - this.checkedAt < CHECK_EVERY_MS) return;
+    this.checkedAt = Date.now();
+    const cached = await this.readCopy();
+    if (cached && Date.now() - cached.at < SUPPORTED_FRESH_MS) return;
+    return this.refresh(cached?.at ?? null);
   }
 
   override async getSupported(): Promise<Supported> {
-    const store = this.store();
-    const stored = store ? await store.getJson<{ at: number; value: Supported }>(supportedKey(this.url)).catch(() => null) : null;
-    const cached = stored && coversNetwork(stored.value) ? stored : null;
+    const cached = await this.readCopy();
     if (cached) {
-      if (Date.now() - cached.at >= SUPPORTED_FRESH_MS) this.refreshInBackground(cached.at);
+      // Inside a request the refresh can be kept alive; at module load it would only be frozen, so
+      // leave it to refreshFacilitatorList on the next request.
+      if (Date.now() - cached.at >= SUPPORTED_FRESH_MS && inRequest()) keepAlive(this.refresh(cached.at));
       return cached.value;
     }
     return this.fetchAndStore();
@@ -131,6 +154,19 @@ export function describeError(err: unknown): string {
 }
 
 const facilitator = new CachedFacilitatorClient({ ...facilitatorConfig, timeoutMs: FACILITATOR_TIMEOUT_MS });
+
+/**
+ * Renew the shared facilitator list after this response is sent, if it is stale. Route handlers call
+ * this first thing; after() keeps the call alive past the response, so it never slows the request and
+ * is never cut off by the instance being frozen. Outside a request it does nothing.
+ */
+export function refreshFacilitatorList() {
+  try {
+    after(() => facilitator.refreshIfStale());
+  } catch {
+    // not inside a request (build, scripts)
+  }
+}
 
 export const resourceServer = new x402ResourceServer(facilitator)
   .register(NETWORK, new ExactEvmScheme())

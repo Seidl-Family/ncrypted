@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { publicOrigin } from "@/lib/http";
-import { PRICE, NETWORK } from "@/lib/x402";
+import { PRICE, NETWORK, refreshFacilitatorList } from "@/lib/x402";
 
 const bearer = [{ receiptToken: [] }];
 const idParam = { name: "id", in: "path", required: true, schema: { type: "string" } };
@@ -17,6 +17,7 @@ const payload = {
 };
 
 export function GET(req: NextRequest) {
+  refreshFacilitatorList();
   return NextResponse.json({
     openapi: "3.1.0",
     info: {
