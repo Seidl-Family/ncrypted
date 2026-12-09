@@ -2,11 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { withX402 } from "@x402/next";
 import type { RouteConfig } from "@x402/core/server";
 import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
+import { declarePaymentIdentifierExtension, extractPaymentIdentifier, PAYMENT_IDENTIFIER } from "@x402/extensions/payment-identifier";
+import { decodePaymentSignatureHeader } from "@x402/core/http";
 import { getDefaultAsset } from "@x402/evm";
 import { z } from "zod";
 import { resourceServer, NETWORK, PRICE, PAY_TO } from "./x402";
 import { storeSecret } from "./secrets";
-import { json, error, publicOrigin } from "./http";
+import { json, error, publicOrigin, sha256 } from "./http";
+import { getStore } from "./store";
 import { track, clientName } from "./usage";
 
 export const CREATE_PATH = "/api/v1/secrets";
@@ -81,14 +84,18 @@ function routeConfig(): RouteConfig {
     mimeType: "application/json",
     serviceName: "ncrypted",
     tags: ["secrets", "encryption", "one-time", "security", "agents"],
-    extensions: declareDiscoveryExtension({
+    extensions: {
+      // Optional idempotency key: a paid retry with the same id gets the original response (see idempotent()).
+      [PAYMENT_IDENTIFIER]: declarePaymentIdentifierExtension(),
+      ...declareDiscoveryExtension({
       bodyType: "json",
       input: exampleInput,
       inputSchema,
       output: {
         example: { id: "Xq3...", url: "https://ncrypted.ai/s/Xq3...", expiresAt: "2026-10-17T12:00:00.000Z", receiptToken: "..." },
       },
-    }),
+      }),
+    },
   };
 }
 
@@ -115,7 +122,74 @@ function withOfferInBody(res: Response): Response {
 
 /** Runs the request through x402: a 402 quote without payment, the handler after a verified payment. */
 export async function paidCreate(req: NextRequest): Promise<Response> {
-  return withOfferInBody(await paid(req));
+  const payId = paymentId(req);
+  return payId ? idempotent(req, payId) : withOfferInBody(await paid(req));
+}
+
+/** The client's x402 payment-identifier (idempotency key), if it sent one. */
+function paymentId(req: NextRequest): string | null {
+  const header = req.headers.get("payment-signature");
+  if (!header) return null;
+  try {
+    return extractPaymentIdentifier(decodePaymentSignatureHeader(header));
+  } catch {
+    return null;
+  }
+}
+
+type Cached = { fp: string; done: false } | { fp: string; done: true; status: number; body: unknown; paymentResponse: string | null };
+const IDEMPOTENCY_TTL = 86_400;
+
+/**
+ * x402 payment-identifier: a retry with the same id and body gets the original 201 without settling
+ * again (marketplaces such as vAPI show this as "retry-safe"); the same id with another body gets 409.
+ */
+async function idempotent(req: NextRequest, payId: string): Promise<Response> {
+  const store = getStore();
+  const key = `payid:${await sha256(payId)}`;
+  const fp = await sha256(await req.clone().text());
+  if (!(await store.setJson(key, { fp, done: false } satisfies Cached, 120, true))) {
+    const prev = await store.getJson<Cached>(key);
+    if (!prev || prev.fp !== fp) return error("payment-identifier was already used for a different request", 409);
+    if (!prev.done) return error("A request with this payment-identifier is still in progress; retry shortly", 409);
+    const res = json(prev.body, prev.status);
+    if (prev.paymentResponse) res.headers.set("PAYMENT-RESPONSE", prev.paymentResponse);
+    return res;
+  }
+  const res = withOfferInBody(await paid(req));
+  if (res.status === 201) {
+    const paymentResponse = res.headers.get("payment-response") ?? res.headers.get("x-payment-response");
+    await store.setJson(key, { fp, done: true, status: 201, body: await res.clone().json(), paymentResponse } satisfies Cached, IDEMPOTENCY_TTL);
+  } else {
+    await store.takeJson(key); // a failed attempt can be retried with the same id
+  }
+  return res;
+}
+
+/**
+ * Both create routes are open to browsers (CORS *) so buyers can pay from a web console such as vAPI's:
+ * the secret is encrypted client-side and no cookies are used, so a cross-origin caller gains nothing.
+ */
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Ncrypted-Free-Remaining",
+};
+
+export function withCors(res: Response): Response {
+  for (const [k, v] of Object.entries(CORS)) res.headers.set(k, v);
+  return res;
+}
+
+export function corsPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...CORS,
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, x-ncrypted-client, x-ncrypted-no-free",
+      "Access-Control-Max-Age": "86400",
+    },
+  });
 }
 
 /** Atomic USDC units for a "$0.005"-style price (USDC has 6 decimals). */
