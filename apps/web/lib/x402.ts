@@ -3,6 +3,7 @@ import { HTTPFacilitatorClient } from "@x402/core/server";
 import { after } from "next/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { bazaarResourceServerExtension } from "@x402/extensions/bazaar";
+import { paymentIdentifierResourceServerExtension } from "@x402/extensions/payment-identifier";
 import { createFacilitatorConfig } from "@coinbase/x402";
 import { Agent, Pool, setGlobalDispatcher } from "undici";
 import { getStore } from "./store";
@@ -171,6 +172,7 @@ export function refreshFacilitatorList() {
 export const resourceServer = new x402ResourceServer(facilitator)
   .register(NETWORK, new ExactEvmScheme())
   .registerExtension(bazaarResourceServerExtension)
+  .registerExtension(paymentIdentifierResourceServerExtension)
   // A failed payment otherwise leaves no trace in the logs. Nothing personal is logged.
   .onVerifyFailure(async ({ error }) => {
     console.warn(`x402 verify failed: ${describeError(error)}`);

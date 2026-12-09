@@ -22,6 +22,7 @@ const created = {
   description: "Created. Share link = url + '#' + key",
   content: { "application/json": { schema: { type: "object", properties: { id: { type: "string" }, url: { type: "string" }, expiresAt: { type: "string" }, receiptToken: { type: "string" } } } } },
 };
+const idReused = { description: "x402 payment-identifier reused for a different request, or the first request is still in progress" };
 const paymentRequired = {
   description: "x402 v2 payment required. The quote is in the base64 PAYMENT-REQUIRED header and repeated in the JSON body.",
   headers: { "PAYMENT-REQUIRED": { schema: { type: "string" }, description: "Base64 JSON x402 PaymentRequired" } },
@@ -49,7 +50,9 @@ export function GET(req: NextRequest) {
           responses: {
             "201": created,
             "402": paymentRequired,
+            "409": idReused,
           },
+          ...(pay ? { "x-payment-info": pay } : {}),
         },
       },
       "/api/v1/secrets/paid": {
@@ -62,6 +65,7 @@ export function GET(req: NextRequest) {
             "201": created,
             "400": { description: "Invalid body (no payment is taken)" },
             "402": paymentRequired,
+            "409": idReused,
           },
           ...(pay ? { "x-payment-info": pay } : {}),
         },
