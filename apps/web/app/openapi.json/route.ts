@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { publicOrigin } from "@/lib/http";
 import { PRICE, NETWORK, refreshFacilitatorList } from "@/lib/x402";
+import { exampleInput, inputSchema, paymentInfo } from "@/lib/paid-create";
+import { FREE_PER_DAY } from "@/lib/usage";
 
 const bearer = [{ receiptToken: [] }];
 const idParam = { name: "id", in: "path", required: true, schema: { type: "string" } };
@@ -16,9 +18,20 @@ const payload = {
   },
 };
 
+const created = {
+  description: "Created. Share link = url + '#' + key",
+  content: { "application/json": { schema: { type: "object", properties: { id: { type: "string" }, url: { type: "string" }, expiresAt: { type: "string" }, receiptToken: { type: "string" } } } } },
+};
+const paymentRequired = {
+  description: "x402 v2 payment required. The quote is in the base64 PAYMENT-REQUIRED header and repeated in the JSON body.",
+  headers: { "PAYMENT-REQUIRED": { schema: { type: "string" }, description: "Base64 JSON x402 PaymentRequired" } },
+  content: { "application/json": { schema: { type: "object" } } },
+};
+
 export function GET(req: NextRequest) {
   refreshFacilitatorList();
-  return NextResponse.json({
+  const pay = paymentInfo();
+  const res = NextResponse.json({
     openapi: "3.1.0",
     info: {
       title: "ncrypted",
@@ -30,15 +43,27 @@ export function GET(req: NextRequest) {
     paths: {
       "/api/v1/secrets": {
         post: {
-          summary: `Store an encrypted one-time secret (x402: ${PRICE} USDC)`,
-          requestBody: {
-            required: true,
-            content: { "application/json": { schema: { ...payload, properties: { ...payload.properties, ttl: { type: "integer", minimum: 300, maximum: 604800, default: 86400 } } } } },
-          },
+          summary: `Store an encrypted one-time secret (first ${FREE_PER_DAY} per day free, then x402: ${PRICE} USDC)`,
+          description: "Free tier first (per IP, TTL up to 24h). Send x-ncrypted-no-free to skip it, or use POST /api/v1/secrets/paid.",
+          requestBody: { required: true, content: { "application/json": { schema: inputSchema, example: exampleInput } } },
           responses: {
-            "201": { description: "Created. Share link = url + '#' + key", content: { "application/json": { schema: { type: "object", properties: { id: { type: "string" }, url: { type: "string" }, expiresAt: { type: "string" }, receiptToken: { type: "string" } } } } } },
-            "402": { description: "x402 payment required" },
+            "201": created,
+            "402": paymentRequired,
           },
+        },
+      },
+      "/api/v1/secrets/paid": {
+        post: {
+          operationId: "createPaidSecret",
+          summary: `Store an encrypted one-time secret, always paid (x402: ${PRICE} USDC)`,
+          description: "Same as POST /api/v1/secrets with no free tier: without a payment it always answers with the x402 quote.",
+          requestBody: { required: true, content: { "application/json": { schema: inputSchema, example: exampleInput } } },
+          responses: {
+            "201": created,
+            "400": { description: "Invalid body (no payment is taken)" },
+            "402": paymentRequired,
+          },
+          ...(pay ? { "x-payment-info": pay } : {}),
         },
       },
       "/api/v1/secrets/{id}/reveal": {
@@ -61,4 +86,6 @@ export function GET(req: NextRequest) {
       },
     },
   });
+  res.headers.set("Access-Control-Allow-Origin", "*");
+  return res;
 }
